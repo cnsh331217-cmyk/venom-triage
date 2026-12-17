@@ -39,7 +39,7 @@ warnings.filterwarnings("ignore", message=".*torch.ao.quantization is deprecated
 ROOT = Path(__file__).resolve().parent
 DEFAULT_OUT = ROOT / "offline_models"
 DEFAULT_MODEL = "openai/clip-vit-base-patch32"
-PROMPT_VERSION = "2026-12-v1"
+PROMPT_VERSION = "2026-12-v2"
 
 # 종별 영어 프롬프트 (CLIP은 영어 문장으로 학습됨) — 여러 문장의 임베딩을 평균내는 '프롬프트 앙상블'
 # 키는 app.py의 종 키와 같아야 한다. 'other'는 '해당 없음/무해' 클래스.
@@ -64,8 +64,14 @@ PROMPTS = {
         "nomura": ["a photo of a giant jellyfish", "a photo of a Nomura's jellyfish in the sea",
                    "a large brownish white jellyfish with tentacles"],
         "bluering": ["a photo of a blue-ringed octopus", "a small yellow octopus with bright blue rings"],
+        # '목록에 없는 생물' 클래스: 문장마다 따로 임베딩해 개방형(open-set) 판별에 사용
         "other": ["a photo of a harmless insect", "a photo of a mosquito", "a photo of a butterfly",
-                  "a photo of an ant", "a photo of a dog or a cat", "a photo of a person"],
+                  "a photo of an ant", "a photo of a dog or a cat", "a photo of a person",
+                  "a photo of a centipede", "a photo of a spider", "a photo of a hairy caterpillar",
+                  "a photo of a moth", "a photo of a honey bee", "a photo of a lizard", "a photo of a frog",
+                  "a photo of a bird", "a photo of a fish", "a photo of a crab", "a photo of a starfish",
+                  "a photo of a sea urchin", "a photo of a beetle", "a photo of a fly", "a photo of a rat or mouse",
+                  "a photo of an earthworm", "a photo of a landscape", "a photo of an everyday object"],
     },
     "plant": {
         "ot": ["a photo of a lacquer tree with pinnate compound leaves", "a photo of Toxicodendron vernicifluum leaves",
@@ -77,7 +83,10 @@ PROMPTS = {
         "tugu": ["a photo of monkshood flowers", "a photo of Aconitum with purple helmet-shaped flowers",
                  "a photo of a wolfsbane plant"],
         "other": ["a photo of grass", "a photo of a harmless garden plant", "a photo of tree leaves",
-                  "a photo of a flower bed"],
+                  "a photo of a flower bed", "a photo of a dandelion", "a photo of clover", "a photo of a rose",
+                  "a photo of a pine tree", "a photo of a mushroom", "a photo of moss", "a photo of a fern",
+                  "a photo of a cactus", "a photo of vegetables", "a photo of rice plants", "a photo of a maple leaf",
+                  "a photo of nettle", "a photo of a landscape", "a photo of an everyday object"],
     },
     "skin": {
         "salmosa": ["a photo of a snake bite with two puncture wounds and swelling",
@@ -170,12 +179,18 @@ def compute_text_bank(model, tokenizer, torch) -> dict:
             with torch.inference_mode():
                 t = as_tensor(model.get_text_features(**tok), "text_embeds", "pooler_output")
             t = t / t.norm(dim=-1, keepdim=True)
-            c = t.mean(0)
-            c = c / c.norm()
-            keys.append(key)
-            embs.append(c.cpu().numpy().astype(np.float32))
+            if key == "other":
+                # 서로 전혀 다른 '목록 밖' 대상들은 평균내지 않고 문장마다 따로 저장 → 확률은 앱에서 합산
+                for row in t:
+                    keys.append(key)
+                    embs.append(row.cpu().numpy().astype(np.float32))
+            else:
+                c = t.mean(0)          # 같은 종을 설명하는 여러 문장은 평균 (프롬프트 앙상블)
+                c = c / c.norm()
+                keys.append(key)
+                embs.append(c.cpu().numpy().astype(np.float32))
         bank[modality] = (keys, np.stack(embs))
-        log(f"  텍스트 임베딩 · {modality}: {len(keys)}개 클래스 × {embs[0].shape[0]}차원")
+        log(f"  텍스트 임베딩 · {modality}: {len(set(keys))}개 클래스({len(keys)}개 벡터) × {embs[0].shape[0]}차원")
     return bank
 
 

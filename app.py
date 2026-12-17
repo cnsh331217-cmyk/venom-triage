@@ -1180,9 +1180,12 @@ def appearance_likelihood(rgb: np.ndarray, modality: str):
         tsim = math.exp(-0.5 * float((dt ** 2).sum()))
         sims[k] = bc
         lik[IDX[k]] = math.exp(10.0 * (bc - 1.0)) * (0.5 + 0.5 * tsim)
+    raw_top_key = max(own, key=lambda k: lik[IDX[k]])
+    raw_top = float(lik[IDX[raw_top_key]])
+    ood = dict(unknown=raw_top < OOD_CV_MIN, score=raw_top, top=raw_top_key, by="OpenCV 색·질감 유사도")
     lik[IDX["other"]] = 0.30
     lik = np.maximum(lik, 1e-3)
-    return lik / lik.max(), sims
+    return lik / lik.max(), sims, ood
 
 
 # ── 온디바이스 신경망 트랙 (CLIP 제로샷 · TFLite 호환 슬롯) ────────────────────────
@@ -1196,6 +1199,10 @@ ENG_AUTO, ENG_CLIP8, ENG_CLIP32, ENG_TFL, ENG_CV = "auto", "clip-int8", "clip-fp
 ENGINE_LABEL = {ENG_AUTO: "자동 선택", ENG_CLIP8: "CLIP ViT-B/32 · INT8 양자화", ENG_CLIP32: "CLIP ViT-B/32 · FP32",
                 ENG_TFL: "TFLite 사용자 모델", ENG_CV: "OpenCV 규칙 특징 (폴백)"}
 NN_WEIGHT = {"organism": 0.8, "plant": 0.8, "skin": 0.5}   # 융합 L = L_nn^w · L_cv^(1−w)
+# 개방형(open-set) 판별: 목록 밖 생물·식물을 억지로 비슷한 종에 맞추지 않기 위한 기준
+OOD_OTHER_MIN = 0.45    # 신경망: '목록 밖' 클래스 확률이 이 이상이면 목록 밖
+OOD_KNOWN_MIN = 0.30    # 신경망: 가장 높은 목록 종 확률이 이 미만이면 목록 밖
+OOD_CV_MIN = 0.60       # OpenCV 폴백: 색·질감만 보므로 유사 점수가 뚜렷이 높을 때만 목록 종으로 인정
 
 TFLITE_SYNONYMS = [   # 라벨 이름 → 종 키 (긴 이름 먼저: '까치살모사'가 '살모사'보다 먼저 매칭)
     ("kkachi", ["까치살모사", "saxatilis", "rock mamushi"]),
@@ -1364,14 +1371,22 @@ class OfflineVisionEngine:
         logits = self.logit_scale * (bank["emb"] @ e)
         z = np.exp(logits - logits.max())
         p = z / z.sum()
+        agg = {}
+        for k, v in zip(bank["keys"], p):          # '목록 밖' 문장들의 확률은 합산
+            agg[k] = agg.get(k, 0.0) + float(v)
         lik = np.full(N_SP, np.nan)
-        for k, v in zip(bank["keys"], p):
+        for k, v in agg.items():
             if k in IDX:
                 lik[IDX[k]] = v
         gate = 0.08 if modality == "skin" else 0.05
         lik = np.where(np.isnan(lik), gate * np.nanmax(lik), lik)
         lik = np.maximum(lik, 1e-4)
-        return lik / lik.max(), {k: float(v) for k, v in zip(bank["keys"], p)}
+        known = {k: v for k, v in agg.items() if k != "other"}
+        top = max(known, key=known.get) if known else "other"
+        p_other, p_top = agg.get("other", 0.0), known.get(top, 0.0)
+        ood = dict(unknown=(modality != "skin") and (p_other >= OOD_OTHER_MIN or p_top < OOD_KNOWN_MIN),
+                   p_other=p_other, p_top=p_top, top=top, by="CLIP '목록 밖' 확률")
+        return lik / lik.max(), agg, ood
 
     # ── TFLite 호환 슬롯 ──
     def _init_tflite(self):
@@ -1435,7 +1450,13 @@ class OfflineVisionEngine:
         for i, si in enumerate(self.tfl["map"][:len(out)]):
             lik[si] += out[i]
             probs[self.tfl["labels"][i]] = float(out[i])
-        return lik / lik.max(), probs
+        p_other = float(lik[IDX["other"]] - 0.02)
+        known_idx = [i for i in range(N_SP) if i != IDX["other"]]
+        top_i = max(known_idx, key=lambda i: lik[i])
+        p_top = float(lik[top_i] - 0.02)
+        ood = dict(unknown=(modality != "skin") and (p_other >= OOD_OTHER_MIN or p_top < OOD_KNOWN_MIN),
+                   p_other=p_other, p_top=p_top, top=KEYS[top_i], by="TFLite 라벨 확률")
+        return lik / lik.max(), probs, ood
 
     # ── 공개 API ──
     def available(self) -> list:
@@ -1446,22 +1467,22 @@ class OfflineVisionEngine:
         return av[0] if av else ENG_CV
 
     def neural(self, rgb: np.ndarray, modality: str, engine: str = ENG_AUTO):
-        """신경망 트랙 우도. 사용할 수 없으면 (None, ENG_CV, {})."""
+        """신경망 트랙 우도. 사용할 수 없으면 (None, ENG_CV, {}, None)."""
         order = self.available() if engine == ENG_AUTO else ([engine] if engine != ENG_CV else [])
         for eng in order:
             try:
                 if eng in (ENG_CLIP8, ENG_CLIP32):
                     if self.text is None or modality not in self.text:
                         continue
-                    lik, probs = self._clip_lik(eng, rgb, modality)
+                    lik, probs, ood = self._clip_lik(eng, rgb, modality)
                 elif eng == ENG_TFL and self.tfl:
-                    lik, probs = self._tflite_lik(rgb, modality)
+                    lik, probs, ood = self._tflite_lik(rgb, modality)
                 else:
                     continue
-                return lik, eng, probs
+                return lik, eng, probs, ood
             except Exception as ex:
                 self.status[eng] = dict(ok=False, msg=f"추론 실패: {ex}")
-        return None, ENG_CV, {}
+        return None, ENG_CV, {}, None
 
 
 @st.cache_resource(show_spinner="오프라인 AI 모델을 불러오는 중…")
@@ -1469,7 +1490,8 @@ def get_engine() -> OfflineVisionEngine:
     return OfflineVisionEngine()
 
 
-# 사진이 없을 때: 특징 선택형 우도 표
+# 사진이 없을 때: 특징 선택형 우도 표 (+ '목록에 없음' 선택지는 원인 확률에 반영하지 않음)
+UNKNOWN_FEATURE = {"organism": "❓ 목록에 없는 다른 생물 (지네·거미·애벌레 등)", "plant": "❓ 목록에 없는 다른 식물"}
 ORG_FEATURES = {
     "🟤 갈색 바탕 + 둥근 동전 무늬 (굵고 짧은 뱀)": {"salmosa": 0.8, "kkachi": 0.35, "yuhyeol": 0.05},
     "⚫ 검은·회백색 띠가 교대 (대비 강한 뱀)": {"kkachi": 0.8, "salmosa": 0.25, "yuhyeol": 0.08},
@@ -1579,14 +1601,14 @@ QUESTIONS = [
               "other": [.50, .30, .20]}),
     Question("seen", "원인을 봤다면, 가장 비슷한 모습은?", "직접 목격한 모습",
              ("🐍 뱀", "🐝 크고 주황빛 벌", "🐜 주황·검정 작은 개미 모양", "🕷️ 피부에 박힌 작은 벌레",
-              "🌿 식물·풀", "🪼 바다 생물(해파리·문어)", "🙈 못 봤음"),
-             {"salmosa": [.72, .01, .01, .01, .01, .01, .23], "kkachi": [.72, .01, .01, .01, .01, .01, .23],
-              "yuhyeol": [.75, .01, .01, .01, .01, .01, .20], "hornet": [.01, .72, .02, .01, .01, .01, .22],
-              "tick": [.01, .01, .02, .50, .01, .01, .44], "paederus": [.01, .02, .50, .03, .01, .01, .42],
-              "ot": [.01, .01, .01, .01, .55, .01, .40], "hwansam": [.01, .01, .01, .01, .65, .01, .30],
-              "cheonnam": [.01, .01, .01, .01, .85, .01, .10], "tugu": [.01, .01, .01, .01, .85, .01, .10],
-              "nomura": [.01, .01, .01, .01, .01, .65, .30], "bluering": [.01, .01, .01, .01, .01, .75, .20],
-              "other": [.08, .08, .06, .06, .06, .04, .62]}),
+              "🌿 식물·풀", "🪼 바다 생물(해파리·문어)", "🙈 못 봤음", "🐾 목록에 없는 다른 생물"),
+             {"salmosa": [.72, .01, .01, .01, .01, .01, .23, .02], "kkachi": [.72, .01, .01, .01, .01, .01, .23, .02],
+              "yuhyeol": [.75, .01, .01, .01, .01, .01, .20, .02], "hornet": [.01, .72, .02, .01, .01, .01, .22, .02],
+              "tick": [.01, .01, .02, .50, .01, .01, .44, .02], "paederus": [.01, .02, .50, .03, .01, .01, .42, .02],
+              "ot": [.01, .01, .01, .01, .55, .01, .40, .02], "hwansam": [.01, .01, .01, .01, .65, .01, .30, .02],
+              "cheonnam": [.01, .01, .01, .01, .85, .01, .10, .02], "tugu": [.01, .01, .01, .01, .85, .01, .10, .02],
+              "nomura": [.01, .01, .01, .01, .01, .65, .30, .02], "bluering": [.01, .01, .01, .01, .01, .75, .20, .02],
+              "other": [.08, .08, .06, .06, .06, .04, .62, .30]}),
     Question("spread", "부은 곳이 점점 넓어지거나 보랏빛 멍처럼 변하나요?", "세포독의 진행성 부종",
              ("📈 네, 계속 번져요", "➖ 그대로예요", "📉 줄거나 거의 없어요"),
              {"salmosa": [.80, .15, .05], "kkachi": [.80, .15, .05], "yuhyeol": [.40, .30, .30],
@@ -1778,7 +1800,7 @@ def level_from_R(r: float) -> int:
     return 4
 
 
-def compute_triage(post, D, q3, spread, q2_answers, skin_feats, redflags_yes, snake_ctx=None):
+def compute_triage(post, D, q3, spread, q2_answers, skin_feats, redflags_yes, snake_ctx=None, unknown_ctx=None):
     d_eff = effective_D(q3)
     contrib = post * d_eff
     epd = float(contrib.sum())
@@ -1841,6 +1863,13 @@ def compute_triage(post, D, q3, spread, q2_answers, skin_feats, redflags_yes, sn
         force(2, "상처 사진만 있음 + 이 장소·계절에 독사 서식(지수 "
               f"{snake_ctx['habitat_index']:.2f}) + 독사 가능성 {snake_ctx['p_snake']:.0%} → "
               "상처 모양만으로 무독성 단정 불가, 최소 레벨 2(응급실 관찰)")
+    # 목록 밖 생물·식물: 원인을 단정하지 않고 증상으로 판단
+    if unknown_ctx and unknown_ctx.get("unknown"):
+        systemic = bool(q3.get("systemic"))
+        if sev_v >= 3 and (v >= 1.3 or systemic):
+            force(2, "목록에 없는 생물·식물 + 심한 증상과 빠른 확산·온몸 증상 → 최소 레벨 2")
+        elif sev_v >= 2 or systemic or (q3.get("count") or 0) >= 1:
+            force(3, "목록에 없는 생물·식물(원인 미확인) + 증상 있음 → 최소 레벨 3 (당일 진료)")
     if post.max() < 0.40 and lvl == 4:
         force(3, f"불확실성 가드: 최상위 후보 확률 {post.max():.0%} < 40% → 자가 처치 대신 레벨 3")
 
@@ -1868,7 +1897,10 @@ def run_pipeline(Dd: dict, cfg: dict) -> dict:
     for k in rf_yes:
         p = normalize(p * robust(red_flag_likelihood(k), cfg["eps"], 2))
         stages.append((f"+위험 신호({k})", p.copy()))
-    has_ident = bool(Dd["ev"].get("organism") or Dd["ev"].get("plant"))
+    def _ident(ev):
+        return bool(ev) and not ev.get("unknown")
+    has_ident = _ident(Dd["ev"].get("organism")) or _ident(Dd["ev"].get("plant"))
+    photo_unknown = any((Dd["ev"].get(m) or {}).get("unknown") for m in ("organism", "plant"))
     need_wound = (not has_ident) and Dd.get("wound") is None
     if Dd.get("wound") is not None:
         p = normalize(p * robust(table_column(WOUND_LIK, Dd["wound"]), cfg["eps"], len(WOUND_CARDS) + 1))
@@ -1913,7 +1945,8 @@ def run_pipeline(Dd: dict, cfg: dict) -> dict:
     # 상처 단독 사진 예외 규칙의 근거: 이 장소·계절의 독사 서식 지수 = max_뱀 (서식혼합 × 계절 × 기온보정)
     snakes = [IDX[k] for k in SNAKE_KEYS]
     hab_idx = float(max(prior_df.iloc[i]["서식혼합"] * prior_df.iloc[i]["계절"] * prior_df.iloc[i]["기온보정"] for i in snakes))
-    nonsnake_seen = q2_ans.get("seen") in (1, 2, 3, 4, 5) or q2_ans.get("mech") in (1, 2, 4, 5)
+    nonsnake_seen = q2_ans.get("seen") in (1, 2, 3, 4, 5, 7) or q2_ans.get("mech") in (1, 2, 4, 5)
+    unknown_ctx = dict(unknown=bool(photo_unknown or q2_ans.get("seen") == 7), photo=bool(photo_unknown))
     p_snake = float(sum(p[i] for i in snakes))
     # 물린 상처가 아닌 패턴은 제외: 점 없는 줄 모양 피부염(화상벌레·옻·해파리) 또는 '긁힌 물집 줄'·'벌레 박힘' 카드
     linear_pattern = bool(skin_feats is not None and skin_feats["n_linear"] >= 1
@@ -1923,12 +1956,12 @@ def run_pipeline(Dd: dict, cfg: dict) -> dict:
                      trigger=bool(skin_feats is not None and not has_ident and not nonsnake_seen and not linear_pattern
                                   and not nonbite_card and hab_idx >= SNAKE_HAB_MIN and p_snake >= SNAKE_P_MIN))
     tri = compute_triage(p, BASE_D, q3, Dd.get("spread"), q2_ans, skin_feats,
-                         [RF[k]["text"][:16] + "…" for k in rf_yes], snake_ctx)
+                         [RF[k]["text"][:16] + "…" for k in rf_yes], snake_ctx, unknown_ctx)
     npn, e_utm, n_utm = national_point_number(Dd["lat"], Dd["lon"])
     return dict(prior=prior, eco=eco, tf=tf, t_loc=t_loc, prior_df=prior_df, stages=stages, post=p, p_q2=p_q2,
                 h_now=h_now, next_q=next_q, ig_df=ig_df, stop_reason=stop_reason, q2_log=q2_log, q2_ans=q2_ans,
                 rf_yes=rf_yes, tri=tri, npn=npn, e_utm=e_utm, n_utm=n_utm, need_wound=need_wound,
-                has_ident=has_ident, snake_ctx=snake_ctx)
+                has_ident=has_ident, snake_ctx=snake_ctx, unknown_ctx=unknown_ctx)
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -2178,19 +2211,27 @@ def store_image_evidence(mod: str, rgb: np.ndarray, source: str, cfg: dict):
         extra = dict(feats=feats, seg=seg)
         Dd["images"][mod] = dict(rgb=rgb, overlay=over)
     else:
-        cv_lik, sims = appearance_likelihood(rgb, mod)
+        cv_lik, sims, cv_ood = appearance_likelihood(rgb, mod)
         extra = dict(sims=sims)
         Dd["images"][mod] = dict(rgb=rgb)
-    nn_lik, used, probs = engine.neural(rgb, mod, cfg["engine"])
+    nn_lik, used, probs, nn_ood = engine.neural(rgb, mod, cfg["engine"])
     if nn_lik is not None:
         w = NN_WEIGHT[mod]
         lik = np.power(nn_lik, w) * np.power(cv_lik, 1 - w)
     else:
         w, lik = 0.0, cv_lik
     lik = np.maximum(lik / lik.max(), 1e-4)
+    ood = None
+    if mod != "skin":
+        ood = nn_ood if nn_ood is not None else cv_ood
+        if ood and ood.get("unknown"):
+            # 목록 밖 생물·식물: 비슷한 종으로 단정하지 않고 원인 확률에 반영하지 않음 → 증상으로 판단
+            extra["fused_L"] = lik.tolist()
+            lik = np.ones(N_SP)
     ms = (time.perf_counter() - t0) * 1000
     Dd["ev"][mod] = dict(L=lik.tolist(), source=source, engine=used, ms=ms, w=w, cv_L=cv_lik.tolist(),
-                         nn_L=None if nn_lik is None else nn_lik.tolist(), probs=probs, **extra)
+                         nn_L=None if nn_lik is None else nn_lik.tolist(), probs=probs,
+                         unknown=bool(ood and ood.get("unknown")), ood=ood, **extra)
     Dd["last_infer"] = dict(ms=ms, engine=used)
 
 
@@ -2227,6 +2268,16 @@ def set_wound(i: int):
 
 def set_q3(field: str, i: int):
     DD()["q3"][field] = i
+
+
+UNKNOWN_FIRST_AID = (
+    "다친 곳을 흐르는 물과 비누로 씻고, 차가운 찜질을 하세요.",
+    "반지·시계처럼 조이는 것은 붓기 전에 빼세요.",
+    "다친 부위를 움직이지 말고 편하게 쉬세요.",
+    "30분 이상 숨쉬기·어지러움·온몸 두드러기가 생기는지 지켜보세요. 생기면 바로 119.",
+    "원인이 된 생물·식물의 사진을 찍어 두면 병원에서 큰 도움이 돼요 (잡거나 만지지는 마세요).",
+)
+UNKNOWN_TABOO = ("상처를 째거나 입으로 빨기", "꽉 묶기", "긁거나 문지르기", "확인되지 않은 민간요법")
 
 
 MAP_POLYGONS = [COAST_MAINLAND + [(38.30, 127.80), (38.25, 127.20), (37.95, 126.68)], COAST_JEJU]
@@ -2438,10 +2489,20 @@ def render_evidence(mod: str, cfg: dict):
     else:
         if img:
             st.image(img["rgb"], width="stretch")
-        own = ORGANISM_KEYS if mod == "organism" else PLANT_KEYS
-        best = max(own, key=lambda k: lik[IDX[k]])
-        st.markdown(f"➡️ 가장 비슷한 것: **{sp(best).icon} {sp(best).name}**")
-    render_change(mod, cfg)
+        if ev.get("unknown"):
+            st.info("🤔 목록에 있는 독성 생물·식물과 많이 달라 보여요. 비슷한 것으로 단정하지 않고, "
+                    "다음 단계에서 증상으로 위급도를 판단할게요.")
+            o = ev.get("ood") or {}
+            if cfg["judge"] and o.get("top"):
+                st.caption(f"개방형 판별({o.get('by')}): 가장 가까운 후보 {sp(o['top']).name} · "
+                           + (f"목록 종 최고 {o['p_top']:.0%} · 목록 밖 {o['p_other']:.0%}" if "p_top" in o
+                              else f"유사 점수 {o.get('score', 0):.2f} < 기준 {OOD_CV_MIN}"))
+        else:
+            own = ORGANISM_KEYS if mod == "organism" else PLANT_KEYS
+            best = max(own, key=lambda k: lik[IDX[k]])
+            st.markdown(f"➡️ 가장 비슷한 것: **{sp(best).icon} {sp(best).name}**")
+    if not ev.get("unknown"):
+        render_change(mod, cfg)
     if cfg["judge"]:
         st.caption(f"반영된 증거: {ev['source']} · 엔진: {ENGINE_LABEL.get(ev.get('engine'), '특징 선택')} · "
                    f"{ev.get('ms', 0):.0f}ms · 융합 L = L_nn^{ev.get('w', 0):.2f} · L_cv^{1 - ev.get('w', 0):.2f}")
@@ -2492,10 +2553,16 @@ def render_photo_tab(mod: str, cfg: dict):
         st.caption("체험용으로 프로그램이 그린 예시 그림이에요. 실제 사진이 아닙니다.")
     else:
         table = ORG_FEATURES if mod == "organism" else PLANT_FEATURES
-        chosen = st.pills("본 모습과 비슷한 것을 고르세요", list(table.keys()), selection_mode="multi", key=f"feat_{mod}") or []
+        chosen = st.pills("본 모습과 비슷한 것을 고르세요", list(table.keys()) + [UNKNOWN_FEATURE[mod]],
+                          selection_mode="multi", key=f"feat_{mod}") or []
         if st.button("✅ 이 모습으로 적용", key=f"featbtn_{mod}", type="primary", disabled=not chosen):
-            lik = feature_selection_likelihood(chosen, table, 0.03 if mod == "organism" else 0.04)
-            Dd["ev"][mod] = dict(L=lik.tolist(), source="모습 선택: " + " / ".join(chosen), engine=None)
+            known = [c for c in chosen if c in table]
+            if known:
+                lik = feature_selection_likelihood(known, table, 0.03 if mod == "organism" else 0.04)
+                Dd["ev"][mod] = dict(L=lik.tolist(), source="모습 선택: " + " / ".join(known), engine=None)
+            else:
+                Dd["ev"][mod] = dict(L=[1.0] * N_SP, source="모습 선택: 목록에 없는 생물·식물", engine=None,
+                                     unknown=True, ood=dict(unknown=True, by="사용자 선택"))
             Dd["images"].pop(mod, None)
             Dd["srcid"][mod] = None
     render_evidence(mod, cfg)
@@ -2800,6 +2867,15 @@ def render_step3(cfg: dict):
         st.markdown("#### ✅ 지금 할 일")
         for t in LEVELS[level]["todo"]:
             st.markdown(f"- {t}")
+
+    if res["unknown_ctx"]["unknown"]:
+        with st.container(border=True):
+            st.markdown("#### ❓ 원인을 특정하지 못했을 때의 응급처치")
+            st.caption("목록에 없는 생물·식물로 보여서, 원인 대신 증상을 기준으로 안내해요.")
+            for t in UNKNOWN_FIRST_AID:
+                st.markdown(f"- {t}")
+            st.markdown('<div class="taboo"><b>⛔ 절대 하지 마세요</b><br>' + "<br>".join(f"✖ {t}" for t in UNKNOWN_TABOO)
+                        + "</div>", unsafe_allow_html=True)
 
     with st.container(border=True):
         st.markdown("#### 🔎 의심되는 원인")
