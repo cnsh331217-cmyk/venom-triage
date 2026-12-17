@@ -1,0 +1,8 @@
+# 기기에서 오프라인 AI(CLIP 제로샷 · INT8)까지 쓰려면:  pip install -r requirements-ai.txt
+-r requirements.txt
+torch>=2.2
+transformers>=4.40
+safetensors>=0.4
+
+# 선택: Teachable Machine .tflite 모델을 쓸 때만 (주석 해제)
+# ai-edge-litert>=1.0

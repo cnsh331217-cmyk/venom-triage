@@ -1,0 +1,12 @@
+# 크래톤 앱 실행 설정 (app.py와 같은 폴더의 .streamlit/config.toml)
+[client]
+# Deploy 버튼 등 개발자용 메뉴 숨김
+toolbarMode = "viewer"
+
+[browser]
+# 사용 통계 전송 끄기 (완전 오프라인 실행)
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#1565C0"
